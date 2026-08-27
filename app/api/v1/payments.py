@@ -3,7 +3,7 @@ from sqlalchemy.orm import Session
 from pydantic import BaseModel
 from app.core.database import get_db
 from app.core.security import get_current_user
-from app.models.models import User, Payment, PaymentStatus, Product, ProductStatus
+from app.models.models import User, Payment, PaymentStatus, Product, ProductStatus, Order, OrderStatus
 from app.services.payment_service import fluxpay_client, FluxPayError
 
 router = APIRouter(prefix="/api/v1/payments", tags=["payments"])
@@ -193,3 +193,71 @@ async def check_payment_status(
         "status": payment.status.value,
         "checkout_request_id": checkout_request_id,
     }
+
+
+class OrderResponse(BaseModel):
+    id: int
+    buyer_id: int
+    seller_id: int
+    product_id: int
+    amount: int
+    status: str
+    payment_id: int | None
+    created_at: str
+
+@router.post("/order", response_model=OrderResponse)
+async def create_order_from_payment(
+    payment_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Create an order from a successful payment"""
+    # Get payment
+    payment = (
+        db.query(Payment)
+        .filter(
+            Payment.id == payment_id,
+            Payment.user_id == current_user.id,
+            Payment.status == PaymentStatus.SUCCESS
+        )
+        .first()
+    )
+    
+    if not payment:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Successful payment not found",
+        )
+    
+    # Check if order already exists for this payment
+    existing_order = db.query(Order).filter(Order.payment_id == payment.id).first()
+    if existing_order:
+        return existing_order
+    
+    # Get product details
+    product = db.query(Product).filter(Product.id == payment.product_id).first()
+    if not product:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Product not found",
+        )
+    
+    # Create order
+    order = Order(
+        buyer_id=current_user.id,
+        seller_id=product.seller_id,
+        product_id=product.id,
+        amount=payment.amount,
+        status=OrderStatus.PAID,  # Since payment is successful
+        payment_id=payment.id,
+    )
+    db.add(order)
+    db.commit()
+    db.refresh(order)
+    
+    # Update product status to sold
+    product.status = ProductStatus.SOLD
+    product.sold_at = func.now()
+    db.commit()
+    
+    return order

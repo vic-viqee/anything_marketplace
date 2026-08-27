@@ -3,7 +3,7 @@ from sqlalchemy.orm import Session
 from pydantic import BaseModel
 from app.core.database import get_db
 from app.core.config import get_settings
-from app.models.models import Payment, PaymentStatus, Product, ProductStatus, User
+from app.models.models import Payment, PaymentStatus, Product, ProductStatus, User, Order, OrderStatus
 from app.services.payment_service import fluxpay_client
 import hmac
 import hashlib
@@ -104,6 +104,35 @@ async def fluxpay_webhook(
             "mpesa_receipt_no"
         )
         db.commit()
+
+        # Create order record for this successful payment
+        try:
+            # Check if order already exists for this payment
+            existing_order = db.query(Order).filter(Order.payment_id == payment.id).first()
+            if not existing_order:
+                # Get product details
+                product = db.query(Product).filter(Product.id == payment.product_id).first()
+                if product:
+                    # Create order
+                    order = Order(
+                        buyer_id=payment.user_id,
+                        seller_id=product.seller_id,
+                        product_id=product.id,
+                        amount=payment.amount,
+                        status=OrderStatus.PAID,  # Since payment is successful
+                        payment_id=payment.id,
+                    )
+                    db.add(order)
+                    db.commit()
+                    db.refresh(order)
+                    print(f"Order {order.id} created for payment {payment.id}")
+                else:
+                    print(f"Product not found for payment {payment.id}")
+            else:
+                print(f"Order already exists for payment {payment.id}")
+        except Exception as e:
+            print(f"Error creating order for payment {payment.id}: {e}")
+            # Don't fail the webhook if order creation fails
 
         # Mark product as sold
         if payment.product_id:
