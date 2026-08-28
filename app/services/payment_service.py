@@ -41,7 +41,7 @@ class FluxPayClient:
                         "X-API-Key": self.api_key,
                         "X-API-Secret": self.api_secret,
                     },
-                    timeout=90.0,  # Increased from 30.0 to 90.0 for FluxPay cold starts
+                    timeout=httpx.Timeout(120.0, connect=10.0),
                 )
 
                 if response.status_code == 200:
@@ -79,7 +79,7 @@ class FluxPayClient:
                         "X-API-Key": self.api_key,
                         "X-API-Secret": self.api_secret,
                     },
-                    timeout=30.0,  # Keep status check timeout shorter
+                    timeout=httpx.Timeout(30.0, connect=5.0),
                 )
 
                 if response.status_code == 200:
@@ -110,7 +110,7 @@ class FluxPayClient:
                         "X-API-Key": self.api_key,
                         "X-API-Secret": self.api_secret,
                     },
-                    timeout=30.0,
+                    timeout=httpx.Timeout(30.0, connect=5.0),
                 )
 
                 if response.status_code == 200:
