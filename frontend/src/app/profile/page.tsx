@@ -3,7 +3,7 @@
 import { useState, useRef, useEffect, Suspense } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { useAuthStore } from '@/context/auth-store';
-import { authApi, ticketsApi } from '@/lib/api';
+import { authApi } from '@/lib/api';
 import { ApiError } from '@/types';
 import { LogOut, User, Settings, Camera, Shield, Star, Crown, Zap, CreditCard, CheckCircle, Clock, XCircle } from 'lucide-react';
 import { SkeletonBlock, SkeletonCircle } from '@/components/Skeleton';
@@ -49,6 +49,7 @@ function ProfileContent() {
   const [loading, setLoading] = useState(false);
   const [uploadingImage, setUploadingImage] = useState(false);
   const [contactAdminLoading, setContactAdminLoading] = useState(false);
+  const [upgradeTier, setUpgradeTier] = useState<'basic' | 'standard' | 'premium'>('standard');
   const [upgradingToSeller, setUpgradingToSeller] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -71,19 +72,42 @@ function ProfileContent() {
   const currentTier = user?.subscription_tier || 'free';
   const tier = tierConfig[currentTier] || tierConfig.free;
 
-  const handleContactAdmin = async () => {
+  const handleSubscriptionUpgrade = async () => {
+    if (!user?.phone) {
+      setError('Your account has no phone number');
+      return;
+    }
     setContactAdminLoading(true);
     setError('');
     setSuccess('');
     try {
-      await ticketsApi.create({
-        ticket_type: 'subscription_request',
-        description: `I would like to upgrade my subscription from ${tierConfig[currentTier]?.name || 'Free'} to Standard plan. Please contact me with the payment details.`,
-      });
-      setSuccess('Your request has been sent. We will contact you shortly.');
+      const res = await authApi.initiateSubscriptionPayment({ phone: user.phone, tier: upgradeTier });
+      const checkoutId = res.data?.checkout_request_id;
+      if (!checkoutId) throw new Error('No checkout request ID returned');
+      setSuccess(`STK push sent for the ${tierConfig[upgradeTier]?.name || upgradeTier} plan. Check your phone to confirm.`);
+
+      const tick = async () => {
+        for (let i = 0; i < 15; i += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 4000));
+          try {
+            const statusRes = await authApi.subscriptionPaymentStatus(checkoutId);
+            if (statusRes.data?.status === 'completed') {
+              const me = await authApi.me();
+              const token = localStorage.getItem('access_token');
+              if (token) setAuth(me.data, token);
+              setSuccess(`Your ${tierConfig[upgradeTier]?.name || upgradeTier} plan is active.`);
+              router.refresh();
+              return;
+            }
+          } catch {
+            // Keep polling; webhook reconciliation may still be in flight.
+          }
+        }
+      };
+      void tick();
     } catch (err) {
       const e = err as ApiError;
-      setError(e.response?.data?.detail || 'Failed to send request');
+      setError(e.response?.data?.detail || 'Failed to start subscription payment');
     } finally {
       setContactAdminLoading(false);
     }
@@ -491,14 +515,26 @@ function ProfileContent() {
           <div className="border border-border rounded-xl p-6">
             <h4 className="font-medium text-foreground mb-2">Upgrade Your Plan</h4>
             <p className="text-sm text-muted-foreground mb-4">
-              Get more featured listings, verified badge, and priority support.
+              Pay with M-Pesa to activate more featured listings, verified badge, and priority support.
             </p>
+            <div className="flex gap-2 mb-4">
+              {(['basic', 'standard', 'premium'] as const).map((t) => (
+                <button
+                  key={t}
+                  type="button"
+                  onClick={() => setUpgradeTier(t)}
+                  className={`flex-1 py-2 rounded-lg border text-sm ${upgradeTier === t ? 'border-primary bg-primary/10 text-foreground' : 'border-input text-muted-foreground'}`}
+                >
+                  {tierConfig[t]?.name || t}
+                </button>
+              ))}
+            </div>
             <button
-              onClick={handleContactAdmin}
+              onClick={handleSubscriptionUpgrade}
               disabled={contactAdminLoading}
               className="w-full py-3 bg-primary text-primary-foreground rounded-full font-medium hover:bg-primary/90 disabled:opacity-50 transition-colors"
             >
-              {contactAdminLoading ? 'Sending...' : 'Contact Admin to Upgrade'}
+              {contactAdminLoading ? 'Sending STK...' : `Pay for ${tierConfig[upgradeTier]?.name || upgradeTier}`}
             </button>
           </div>
 

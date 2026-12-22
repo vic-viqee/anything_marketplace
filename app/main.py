@@ -255,6 +255,8 @@ app.include_router(reports_router)
 app.include_router(ws_router)
 app.include_router(payments_router)
 app.include_router(webhooks_router)
+# Canonical path (matches FluxPay docs) + legacy alias (/webhooks/fluxpay) kept for rollout safety.
+app.include_router(webhooks_router, prefix="/api/v1")
 app.include_router(users_router)
 
 

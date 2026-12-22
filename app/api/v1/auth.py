@@ -43,6 +43,17 @@ else:
 router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 
 
+def _format_flux_phone(phone: str) -> str:
+    cleaned = str(phone or "").replace("+", "").replace(" ", "")
+    if cleaned.startswith("0"):
+        cleaned = "254" + cleaned[1:]
+    elif cleaned.startswith("7") and len(cleaned) == 9:
+        cleaned = "254" + cleaned
+    elif cleaned.startswith("1") and len(cleaned) == 9:
+        cleaned = "254" + cleaned
+    return cleaned
+
+
 SUBSCRIPTION_LIMITS = {
     "free": 2,
     "basic": 5,
@@ -158,12 +169,14 @@ async def register(
         db.commit()
         db.refresh(new_user)
 
-        reference = f"REG_{new_user.id}_{tier}_{int(func.now().timestamp())}"
+        reference = f"MKT-SUB-{new_user.id}-{tier}-register"
+        idempotency_key = f"{reference}-init"
         try:
             result = await fluxpay_client.initiate_payment(
                 amount=tier_price,
-                phone_number=user_data.phone,
+                phone_number=_format_flux_phone(user_data.phone),
                 reference=reference,
+                idempotency_key=idempotency_key,
             )
 
             new_user.pending_payment_checkout_id = result.get("checkout_request_id")
@@ -419,11 +432,13 @@ async def initiate_subscription_payment(
     from app.services.payment_service import fluxpay_client, FluxPayError
 
     try:
-        reference = f"REG_{user.id}_{tier}_{int(func.now().timestamp())}"
+        reference = f"MKT-SUB-{user.id}-{tier}-upgrade"
+        idempotency_key = f"{reference}-init"
         result = await fluxpay_client.initiate_payment(
             amount=tier_price,
-            phone_number=payment_data.phone,
+            phone_number=_format_flux_phone(payment_data.phone),
             reference=reference,
+            idempotency_key=idempotency_key,
         )
 
         user.pending_tier = tier
@@ -447,41 +462,30 @@ async def initiate_subscription_payment(
 
 
 @router.post("/mpesa/callback")
-async def mpesa_callback(
+async def mpesa_legacy_callback(
     callback: MpesaCallback,
     db: Session = Depends(get_db),
 ):
-    """Handle M-Pesa payment callback"""
-    if callback.result_code != 0:
-        return {"status": "failed", "message": callback.result_desc}
+    """Legacy callback path disabled.
 
-    user = (
-        db.query(User)
-        .filter(User.pending_payment_checkout_id == callback.checkout_request_id)
-        .first()
+    Canonical path is the signed FluxPay webhook: POST /api/v1/webhooks/fluxpay.
+    This unsigned endpoint is a spoofing risk and must not process payments.
+    """
+    raise HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail="Legacy unsigned callback disabled. Use /api/v1/webhooks/fluxpay.",
     )
-
-    if not user:
-        return {"status": "ignored", "message": "No pending payment found"}
-
-    tier = user.pending_tier
-    user.role = UserRole.SELLER
-    user.subscription_tier = tier
-    user.subscription_started_at = func.now()
-    user.pending_tier = None
-    user.pending_payment_checkout_id = None
-    user.payment_pending_at = None
-    db.commit()
-
-    return {"status": "success", "user_id": user.id, "tier": tier}
 
 
 @router.get("/payment-status/{checkout_request_id}")
-def check_payment_status(
+async def check_payment_status(
     checkout_request_id: str,
     db: Session = Depends(get_db),
 ):
-    """Check payment status (polling endpoint for frontend)"""
+    """Check subscription payment status (polling fallback; shares reconcile with webhook)"""
+    from app.services.payment_service import fluxpay_client
+    from app.services.payment_reconcile import reconcile_fluxpay_event
+
     user = (
         db.query(User)
         .filter(User.pending_payment_checkout_id == checkout_request_id)
@@ -491,11 +495,30 @@ def check_payment_status(
     if not user:
         return {"status": "completed", "message": "Payment processed"}
 
-    if user.pending_payment_checkout_id is None:
+    gateway_error = None
+    try:
+        remote = await fluxpay_client.check_payment_status(checkout_request_id)
+        reconcile_fluxpay_event(
+            db,
+            checkout_request_id=checkout_request_id,
+            status=remote.get("status", "PENDING"),
+            reference=remote.get("reference"),
+            amount=remote.get("amountKes") or remote.get("amount"),
+            mpesa_receipt_no=remote.get("mpesaReceiptNo"),
+            failure_reason=remote.get("failureReason"),
+        )
+        gateway_error = remote.get("error")
+    except Exception:
+        gateway_error = "status_check_failed"
+
+    db.refresh(user)
+    if not user.pending_payment_checkout_id:
         return {
             "status": "completed",
             "tier": user.subscription_tier,
             "role": user.role.value,
         }
-
-    return {"status": "pending", "message": "Waiting for payment..."}
+    response = {"status": "pending", "message": "Waiting for payment..."}
+    if gateway_error:
+        response["gateway_status"] = "unknown"
+    return response

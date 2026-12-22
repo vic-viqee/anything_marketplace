@@ -25,7 +25,7 @@ class Settings(BaseSettings):
     CORS_ORIGINS: str = ""
 
     # FluxPay Configuration
-    FLUXPAY_API_URL: str = "https://fluxpay-api.onrender.com"
+    FLUXPAY_API_URL: str = "https://fluxpay-backend.onrender.com"
     FLUXPAY_API_KEY: str = ""
     FLUXPAY_API_SECRET: str = ""
     FLUXPAY_WEBHOOK_SECRET: str = ""

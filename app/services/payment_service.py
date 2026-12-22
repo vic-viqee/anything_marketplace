@@ -23,10 +23,18 @@ class FluxPayClient:
         amount: int,
         phone_number: str,
         reference: str = None,
+        idempotency_key: str | None = None,
     ) -> dict:
         """Initiate M-Pesa STK Push payment"""
         if not self.api_key or not self.api_secret:
             raise FluxPayError("FluxPay API not configured")
+
+        headers = {
+            "X-API-Key": self.api_key,
+            "X-API-Secret": self.api_secret,
+        }
+        if idempotency_key:
+            headers["X-Idempotency-Key"] = idempotency_key
 
         async with httpx.AsyncClient() as client:
             try:
@@ -37,29 +45,27 @@ class FluxPayClient:
                         "phoneNumber": phone_number,
                         "reference": reference,
                     },
-                    headers={
-                        "X-API-Key": self.api_key,
-                        "X-API-Secret": self.api_secret,
-                    },
+                    headers=headers,
                     timeout=httpx.Timeout(120.0, connect=10.0),
                 )
 
+                try:
+                    payload = response.json()
+                except ValueError:
+                    payload = {}
+
                 if response.status_code == 200:
-                    data = response.json()
                     return {
                         "success": True,
-                        "checkout_request_id": data.get("data", {}).get(
+                        "checkout_request_id": (payload.get("data") or {}).get(
                             "checkoutRequestId"
                         ),
                         "amount": amount,
                         "reference": reference,
                     }
                 else:
-                    error = response.json()
-                    raise FluxPayError(
-                        error.get("message", "Payment initiation failed"),
-                        code=str(response.status_code),
-                    )
+                    message = payload.get("message") or payload.get("detail") or response.text[:200] or "Payment initiation failed"
+                    raise FluxPayError(message, code=str(response.status_code))
 
             except httpx.TimeoutException:
                 raise FluxPayError("Payment request timed out", code="timeout")
@@ -83,18 +89,36 @@ class FluxPayClient:
                 )
 
                 if response.status_code == 200:
-                    data = response.json()
-                    return data.get("data", {})
+                    try:
+                        data = response.json()
+                    except ValueError:
+                        return {
+                            "status": "unknown",
+                            "checkoutRequestId": checkout_request_id,
+                            "error": "invalid_json",
+                        }
+                    result = data.get("data", {}) if isinstance(data, dict) else {}
+                    if isinstance(result, dict):
+                        return result
+                    return {"status": "unknown", "checkoutRequestId": checkout_request_id}
                 else:
                     return {
                         "status": "unknown",
                         "checkoutRequestId": checkout_request_id,
+                        "error": f"http_{response.status_code}",
                     }
 
+            except httpx.TimeoutException:
+                return {
+                    "status": "unknown",
+                    "checkoutRequestId": checkout_request_id,
+                    "error": "timeout",
+                }
             except httpx.RequestError:
                 return {
                     "status": "unknown",
                     "checkoutRequestId": checkout_request_id,
+                    "error": "request_error",
                 }
 
     async def get_business_info(self) -> dict:

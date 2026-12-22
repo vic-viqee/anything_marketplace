@@ -1,160 +1,97 @@
 # Anything Marketplace
 
-A P2P (peer-to-peer) marketplace MVP for buying and selling anything. Built with a "Pay on Delivery" model - no payment processing, just connect buyers and sellers directly. Designed for Kenyan users with M-Pesa integration support.
+A P2P marketplace MVP built with FastAPI and Next.js.
 
-## Live Demo
+## Features
 
-- **Frontend**: [https://anything-marketplace-web.onrender.com/](https://anything-marketplace-web.onrender.com/)
-
-## About
-
-Anything Marketplace connects buyers and sellers without processing payments — transactions happen on delivery. Sellers list products, buyers browse and chat, and both parties meet to complete the deal. Built for the Kenyan market with M-Pesa integration, subscription tiers, KYC verification, and real-time P2P messaging.
-
-## What It Does
-
-- **Browse Listings**: View products in a paginated feed with category filters, featured listings pinned to top
-- **Post Ads**: Sellers can list items with images (auto-compressed)
-- **Product Approval**: Admin must approve seller products before they appear in feed
-- **Subscription Tiers**: Free, Basic, Standard, and Premium plans with different featured listing limits
-- **KYC Verification**: Sellers required to submit ID and selfie for verification (Standard/Premium get verified badges)
-- **Chat**: Built-in P2P messaging between buyers and sellers
-- **Mark as Sold**: Sellers mark items as sold after transaction
-- **Rate**: Buyers can rate sellers (1-5 stars) after completed sales
-- **Report System**: Users can report suspicious products or users
-- **User Profiles**: Update username, profile photo, and password
-- **Dark/Light Mode**: Toggle between themes
+- Browse products (no login required)
+- Seller product management
+- Real-time chat between buyers and sellers
+- M-Pesa STK payments via FluxPay (product purchase + subscription upgrade)
+- Admin dashboard with analytics
 
 ## Tech Stack
 
-### Backend
-- **FastAPI** - Modern Python web framework
-- **PostgreSQL** - Primary database (Neon on production)
-- **Redis** - Caching for feed endpoints (optional)
-- **SQLAlchemy** - ORM for database operations
-- **JWT** - Token-based authentication
-- **Pillow** - Image compression
-- **Cloudinary** - Image storage (production)
+- **Backend**: FastAPI, PostgreSQL, Redis, WebSockets
+- **Frontend**: Next.js 16, Tailwind CSS
+- **Real-time**: Redis pub/sub + WebSockets
 
-### Frontend
-- **Next.js 16** - React framework with App Router
-- **TypeScript** - Type safety
-- **Tailwind CSS v4** - Utility-first styling with OKLCH theme
-- **Zustand** - Lightweight state management (auth store)
-- **Axios** - HTTP client
+## Quick Start (Docker, recommended for local)
 
-## Project Structure
+```bash
+cp .env.example .env
+cp frontend/.env.example frontend/.env.local
+# Fill FLUXPAY_* in .env (UI-first: FluxPay dashboard -> create dedicated business -> API key)
 
-```
-marketplace/
-├── app/                    # FastAPI backend
-│   ├── api/v1/            # API endpoints
-│   ├── core/              # Config, DB, security
-│   ├── models/            # SQLAlchemy models
-│   ├── schemas/           # Pydantic schemas
-│   ├── services/          # Business logic
-│   └── main.py            # App entry point
-├── frontend/              # Next.js frontend
-│   └── src/
-│       ├── app/           # Pages
-│       ├── components/    # React components
-│       ├── context/       # State stores
-│       ├── lib/           # API client
-│       └── types/         # TypeScript types
-├── uploads/               # Local image storage
-├── docker-compose.yml     # Docker orchestration
-└── tests/                 # Backend tests
+# Backend + Postgres + Redis
+docker compose up --build
+
+# Optional: include frontend container too
+docker compose --profile full up --build
 ```
 
-## User Roles
+- API: http://localhost:8000 (health: `/health`)
+- Frontend (local `npm run dev` or `--profile full`): http://localhost:3000
 
-- **Customer**: Browse products, message sellers, rate after purchase, report suspicious content
-- **Seller**: All customer abilities + post new listings + subscribe to plans + submit KYC
-- **Admin**: All abilities + approve/reject products, manage users, review KYC, manage subscriptions, handle reports
-
-## Running Locally
+## Quick Start (manual)
 
 ### Prerequisites
-- Docker & Docker Compose
-- Node.js 18+ (for frontend development)
-- Python 3.11+ (for backend development)
 
-### Option 1: Docker Only (Backend)
+- Python 3.11+
+- Node.js 18+
+- PostgreSQL
+- Redis (optional)
+
+### Backend
 
 ```bash
-# Start PostgreSQL, Redis, and FastAPI
-docker-compose up --build
-
-# API runs at http://localhost:8000
-# Docs at http://localhost:8000/docs
+pip install -r requirements.txt
+cp .env.example .env
+# Edit .env with your settings (including FLUXPAY_* for this project's own FluxPay business)
+uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 ```
 
-### Option 2: Full Stack Development
+### Frontend
 
 ```bash
-# 1. Start infrastructure
-docker-compose up -d postgres redis
-
-# 2. Setup Python backend
-cd marketplace
-python -m venv venv
-source venv/bin/activate
-pip install -r requirements.txt
-uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
-
-# 3. Setup Next.js frontend
 cd frontend
 npm install
+cp .env.example .env.local
 npm run dev
-
-# Frontend runs at http://localhost:3000
 ```
 
-### Environment Variables (Local Development)
+Visit http://localhost:3000
 
-Create `.env` file in project root:
-```
-DATABASE_URL=postgresql://postgres:postgres@localhost:5432/marketplace
-REDIS_HOST=localhost
-REDIS_PORT=6379
-SECRET_KEY=supersecretkey123456789
-ALGORITHM=HS256
-ACCESS_TOKEN_EXPIRE_MINUTES=60
+## FluxPay (M-Pesa) local test flow
 
-# CORS
-CORS_ORIGINS=["http://localhost:3000"]
+This project must use its **own FluxPay business/merchant credentials** (no shared secrets).
 
-# Rate limiting
-RATE_LIMIT_ENABLED=true
-RATE_LIMIT_DEFAULT=100/minute
-RATE_LIMIT_AUTH=10/minute
+1. **Phase 0 (UI first):** FluxPay dashboard -> sign up dedicated Anything Marketplace business -> create API key -> validate key -> save `FLUXPAY_API_KEY/SECRET` in `.env`.
+2. **Run backend** locally (`docker compose up --build` or uvicorn) and expose webhook with ngrok:
+   ```bash
+   ngrok http 8000
+   ```
+3. **Register webhook (dashboard UI first):** URL = `https://<ngrok>/api/v1/webhooks/fluxpay`, events `payment.success`, `payment.failed`.
+   - Automation alternative: `python scripts/register_fluxpay_webhook.py --url https://<ngrok>/api/v1/webhooks/fluxpay`
+4. Copy webhook secret to `FLUXPAY_WEBHOOK_SECRET`, restart backend, then **send dashboard Test Ping** (expect 2xx). `ping` is acknowledged.
+5. **Sandbox STK test:** use phone `254708374149`. Verify product checkout + subscription upgrade flows, success/failed handling, replay/idempotency, and polling fallback (`/api/v1/payments/check/{checkoutRequestId}` / `/api/v1/auth/payment-status/{checkoutRequestId}`).
+6. **After ngrok restart:** re-register/update webhook URL and send Test Ping before another STK.
 
-# Storage
-STORAGE_TYPE=local
-```
+Deployed webhook URL: `https://anything-marketplace-api.onrender.com/api/v1/webhooks/fluxpay`
 
-For frontend, create `.env.local`:
-```
-NEXT_PUBLIC_API_URL=http://localhost:8000
-```
+## Environment Variables
 
-### Environment Variables (Production - Render)
-
-For backend on Render:
-```
-DATABASE_URL=postgresql://neondb_owner:password@ep-xxx.eu-west-2.aws.neon.tech/neondb?sslmode=require
-CLOUDINARY_CLOUD_NAME=your_cloud_name
-CLOUDINARY_API_KEY=your_api_key
-CLOUDINARY_API_SECRET=your_api_secret
-SECRET_KEY=random_32_char_string
-DEBUG=false
-CORS_ORIGINS=["https://your-frontend.onrender.com"]
-REDIS_HOST=
-```
-
-For frontend on Render:
-```
-NEXT_PUBLIC_API_URL=https://your-backend.onrender.com
-```
+| Variable | Description | Default |
+|----------|-------------|---------|
+| DATABASE_URL | PostgreSQL connection string | postgresql://postgres:postgres@localhost:5432/marketplace |
+| REDIS_HOST | Redis host | localhost |
+| REDIS_PORT | Redis port | 6379 |
+| SECRET_KEY | JWT secret key | (change in production) |
+| ACCESS_TOKEN_EXPIRE_MINUTES | Token expiry | 60 |
+| FLUXPAY_API_URL | FluxPay base URL | https://fluxpay-backend.onrender.com |
+| FLUXPAY_API_KEY | FluxPay API key (server-side only) |  |
+| FLUXPAY_API_SECRET | FluxPay API secret (server-side only) |  |
+| FLUXPAY_WEBHOOK_SECRET | FluxPay webhook signing secret |  |
 
 ## API Endpoints
 

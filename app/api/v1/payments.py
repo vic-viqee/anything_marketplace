@@ -1,10 +1,12 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
+from sqlalchemy.sql import func
 from app.core.database import get_db
 from app.core.security import get_current_user
 from app.models.models import User, Payment, PaymentStatus, Product, ProductStatus, Order, OrderStatus
 from app.services.payment_service import fluxpay_client, FluxPayError
+from app.services.payment_reconcile import reconcile_fluxpay_event
 
 router = APIRouter(prefix="/api/v1/payments", tags=["payments"])
 
@@ -56,27 +58,36 @@ async def initiate_payment(
         phone = "254" + phone[-9:]
 
     try:
-        # Create pending payment record
+        # Create pending payment record (reference created before insert for stable idempotency)
+        import uuid
+
+        # Use a deterministic short token until we have payment.id; update after insert.
+        pending_ref = f"MKT-ORD-{product.id}-{current_user.id}-{str(uuid.uuid4())[:8]}"
         payment = Payment(
             user_id=current_user.id,
             product_id=product.id,
             amount=product.price,
             status=PaymentStatus.PENDING,
-            reference=f"ORDER-{product.id}-{current_user.id}",
+            reference=pending_ref,
         )
         db.add(payment)
         db.commit()
         db.refresh(payment)
 
+        reference = f"MKT-ORD-{payment.id}"
+        idempotency_key = f"{reference}-init"
+
         # Initiate payment with FluxPay
         result = await fluxpay_client.initiate_payment(
             amount=product.price,
             phone_number=phone,
-            reference=f"ORDER-{payment.id}",
+            reference=reference,
+            idempotency_key=idempotency_key,
         )
 
-        # Update payment with checkout request ID
+        # Update payment with checkout request ID and canonical reference
         payment.fluxpay_checkout_request_id = result.get("checkout_request_id")
+        payment.reference = reference
         db.commit()
 
         return {
@@ -122,29 +133,31 @@ async def get_payment(
             detail="Payment not found",
         )
 
-    # Check status with FluxPay if still pending
     if payment.status == PaymentStatus.PENDING and payment.fluxpay_checkout_request_id:
         try:
             fluxpay_status = await fluxpay_client.check_payment_status(
                 payment.fluxpay_checkout_request_id
             )
-            db_status = fluxpay_status.get("status", "").upper()
-
-            if db_status == "SUCCESS":
-                payment.status = PaymentStatus.SUCCESS
-                db.commit()
-            elif db_status == "FAILED":
-                payment.status = PaymentStatus.FAILED
-                db.commit()
+            reconcile_fluxpay_event(
+                db,
+                checkout_request_id=payment.fluxpay_checkout_request_id,
+                status=fluxpay_status.get("status", "PENDING"),
+                reference=payment.reference,
+                amount=fluxpay_status.get("amountKes") or fluxpay_status.get("amount"),
+                mpesa_receipt_no=fluxpay_status.get("mpesaReceiptNo"),
+                failure_reason=fluxpay_status.get("failureReason"),
+            )
         except Exception:
             pass
 
+    db.refresh(payment)
     return {
         "id": payment.id,
         "amount": payment.amount,
         "status": payment.status.value,
         "fluxpay_checkout_request_id": payment.fluxpay_checkout_request_id,
         "mpesa_receipt_no": payment.mpesa_receipt_no,
+        "reference": payment.reference,
         "created_at": payment.created_at.isoformat() if payment.created_at else None,
     }
 
@@ -155,7 +168,7 @@ async def check_payment_status(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Check payment status"""
+    """Check payment status (polling fallback; shares reconcile with webhook)"""
 
     payment = (
         db.query(Payment)
@@ -174,25 +187,31 @@ async def check_payment_status(
 
     if payment.status == PaymentStatus.PENDING:
         try:
-            fluxpay_status = await fluxpay_client.check_payment_status(
-                checkout_request_id
+            fluxpay_status = await fluxpay_client.check_payment_status(checkout_request_id)
+            reconcile_fluxpay_event(
+                db,
+                checkout_request_id=checkout_request_id,
+                status=fluxpay_status.get("status", "PENDING"),
+                reference=payment.reference,
+                amount=fluxpay_status.get("amountKes") or fluxpay_status.get("amount"),
+                mpesa_receipt_no=fluxpay_status.get("mpesaReceiptNo"),
+                failure_reason=fluxpay_status.get("failureReason"),
             )
-            db_status = fluxpay_status.get("status", "").upper()
-
-            if db_status == "SUCCESS":
-                payment.status = PaymentStatus.SUCCESS
-                payment.mpesa_receipt_no = fluxpay_status.get("mpesaReceiptNo")
-                db.commit()
-            elif db_status == "FAILED":
-                payment.status = PaymentStatus.FAILED
-                db.commit()
+            gateway_error = fluxpay_status.get("error")
         except Exception:
-            pass
+            gateway_error = "status_check_failed"
 
-    return {
+    db.refresh(payment)
+    response = {
         "status": payment.status.value,
         "checkout_request_id": checkout_request_id,
+        "payment_id": payment.id,
+        "order_created": bool(db.query(Order).filter(Order.payment_id == payment.id).first()),
     }
+    if payment.status == PaymentStatus.PENDING and 'gateway_error' in locals() and gateway_error:
+        response["gateway_status"] = "unknown"
+        response["message"] = "FluxPay status unavailable; webhook reconciliation may still complete payment."
+    return response
 
 
 class OrderResponse(BaseModel):
@@ -211,53 +230,38 @@ async def create_order_from_payment(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Create an order from a successful payment"""
-    # Get payment
+    """Create an order from a successful payment (idempotent).
+
+    Prefer calling the shared reconcile path; direct endpoint kept for compatibility.
+    """
     payment = (
         db.query(Payment)
         .filter(
             Payment.id == payment_id,
             Payment.user_id == current_user.id,
-            Payment.status == PaymentStatus.SUCCESS
+            Payment.status == PaymentStatus.SUCCESS,
         )
         .first()
     )
-    
+
     if not payment:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Successful payment not found",
         )
-    
-    # Check if order already exists for this payment
-    existing_order = db.query(Order).filter(Order.payment_id == payment.id).first()
-    if existing_order:
-        return existing_order
-    
-    # Get product details
-    product = db.query(Product).filter(Product.id == payment.product_id).first()
-    if not product:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Product not found",
-        )
-    
-    # Create order
-    order = Order(
-        buyer_id=current_user.id,
-        seller_id=product.seller_id,
-        product_id=product.id,
+
+    result = reconcile_fluxpay_event(
+        db,
+        checkout_request_id=payment.fluxpay_checkout_request_id or "",
+        status="SUCCESS",
+        reference=payment.reference,
         amount=payment.amount,
-        status=OrderStatus.PAID,  # Since payment is successful
-        payment_id=payment.id,
     )
-    db.add(order)
-    db.commit()
-    db.refresh(order)
-    
-    # Update product status to sold
-    product.status = ProductStatus.SOLD
-    product.sold_at = func.now()
-    db.commit()
-    
+    if not result.ok:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=result.message)
+
+    order = db.query(Order).filter(Order.payment_id == payment.id).first()
+    if not order:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Order creation failed")
+
     return order

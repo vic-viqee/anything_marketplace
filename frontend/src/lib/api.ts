@@ -47,6 +47,12 @@ export const authApi = {
       headers: { 'Content-Type': 'multipart/form-data' },
     });
   },
+
+  initiateSubscriptionPayment: (data: { phone: string; tier: string }) =>
+    api.post('/api/v1/auth/initiate-payment', data),
+
+  subscriptionPaymentStatus: (checkoutRequestId: string) =>
+    api.get(`/api/v1/auth/payment-status/${checkoutRequestId}`),
 };
 
 export const productsApi = {

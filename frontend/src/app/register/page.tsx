@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useRef } from 'react';
+import { useState, useRef, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { ApiError, SUBSCRIPTION_TIERS, SubscriptionTier } from '@/types';
@@ -22,6 +22,8 @@ export default function Register() {
   const [kycSelfie, setKycSelfie] = useState<File | null>(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+  const [paymentPending, setPaymentPending] = useState(false);
+  const [checkoutRequestId, setCheckoutRequestId] = useState('');
   const router = useRouter();
   const { setAuth } = useAuthStore();
   const idFrontRef = useRef<HTMLInputElement>(null);
@@ -53,12 +55,25 @@ export default function Register() {
   };
 
   const handleTierContinue = () => {
-    if (subscriptionTier !== 'free') {
-      setStep(3);
-    } else {
-      handleRegister();
-    }
+    // Paid tiers initiate an M-Pesa STK push during registration.
+    handleRegister();
   };
+
+  useEffect(() => {
+    if (!paymentPending || !checkoutRequestId) return;
+    const id = setInterval(async () => {
+      try {
+        const res = await authApi.subscriptionPaymentStatus(checkoutRequestId);
+        if (res.data?.status === 'completed') {
+          setError('');
+          router.push('/login?paid=1');
+        }
+      } catch {
+        // Keep polling; the backend will reconcile via webhook.
+      }
+    }, 4000);
+    return () => clearInterval(id);
+  }, [paymentPending, checkoutRequestId, router]);
 
   const handleKycSubmit = async () => {
     if (!kycIdFront || !kycSelfie) {
@@ -74,7 +89,14 @@ export default function Register() {
 
     try {
       const res = await authApi.register({ phone, username, password, role, subscription_tier: subscriptionTier });
-      const { access_token, user } = res.data;
+      const { access_token, user, payment_pending, checkout_request_id } = res.data;
+
+      if (payment_pending && checkout_request_id) {
+        setCheckoutRequestId(checkout_request_id);
+        setPaymentPending(true);
+        setLoading(false);
+        return;
+      }
 
       localStorage.setItem('access_token', access_token);
 
@@ -205,7 +227,7 @@ export default function Register() {
                         <p className="text-sm text-muted-foreground">You can upgrade later from your profile.</p>
                       ) : (
                         <button onClick={(e) => { e.stopPropagation(); handleTierContinue(); }} className="w-full py-2 bg-primary text-primary-foreground rounded-lg text-sm font-medium">
-                          Contact Admin for Approval
+                          Pay with M-Pesa
                         </button>
                       )}
                     </div>
@@ -216,7 +238,7 @@ export default function Register() {
 
             <div className="flex gap-4">
               <button type="button" onClick={handleTierContinue} disabled={loading} className="flex-1 py-3 bg-primary text-primary-foreground rounded-full font-medium hover:bg-primary/90 disabled:opacity-50 transition-colors">
-                {loading ? 'Processing...' : subscriptionTier === 'free' ? 'Continue with Free' : 'Contact Admin'}
+                {loading ? 'Processing...' : subscriptionTier === 'free' ? 'Continue with Free' : 'Pay with M-Pesa'}
               </button>
             </div>
           </div>
@@ -284,6 +306,13 @@ export default function Register() {
             <p className="text-center text-xs text-muted-foreground">
               By continuing, you agree to our Terms of Service and Privacy Policy.
             </p>
+          </div>
+        )}
+
+        {paymentPending && (
+          <div className="p-6 rounded-lg border border-primary/20 bg-primary/5 text-center space-y-2">
+            <h2 className="font-serif text-xl text-foreground">Check your phone</h2>
+            <p className="text-sm text-muted-foreground">An M-Pesa STK push has been sent. Enter your PIN to activate your seller plan. This page will update automatically.</p>
           </div>
         )}
 
